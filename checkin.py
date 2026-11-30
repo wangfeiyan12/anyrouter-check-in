@@ -129,10 +129,50 @@ async def get_waf_cookies_with_playwright(account_name: str, login_url: str, req
 				return None
 
 
-def get_user_info(client, headers, user_info_url: str):
+def refresh_access_token(client, headers: dict, provider_config) -> bool:
+	"""使用刷新 Cookie 获取新版 API access token"""
+	try:
+		response = client.post(
+			f'{provider_config.domain}/api/user/auth/refresh',
+			headers=headers,
+			timeout=30,
+		)
+		if response.status_code != 200:
+			return False
+
+		data = response.json()
+		if not isinstance(data, dict) or data.get('success') is False:
+			return False
+
+		payload = data.get('data', data)
+		if not isinstance(payload, dict):
+			return False
+
+		token = payload.get('accessToken') or payload.get('access_token')
+		if not token:
+			for key in ('session', 'auth', 'tokens'):
+				nested = payload.get(key)
+				if isinstance(nested, dict):
+					token = nested.get('accessToken') or nested.get('access_token')
+					if token:
+						break
+
+		if not isinstance(token, str) or not token:
+			return False
+
+		headers['Authorization'] = 'Bearer ' + token
+		return True
+	except Exception:
+		return False
+
+
+def get_user_info(client, headers, user_info_url: str, provider_config=None):
 	"""获取用户信息"""
 	try:
 		response = client.get(user_info_url, headers=headers, timeout=30)
+		if response.status_code == 401 and provider_config and provider_config.name == 'anyrouter':
+			if refresh_access_token(client, headers, provider_config):
+				response = client.get(user_info_url, headers=headers, timeout=30)
 
 		if response.status_code == 200:
 			data = response.json()
@@ -174,8 +214,46 @@ def execute_check_in(client, account_name: str, provider_config, headers: dict):
 	checkin_headers = headers.copy()
 	checkin_headers.update({'Content-Type': 'application/json', 'X-Requested-With': 'XMLHttpRequest'})
 
-	sign_in_url = f'{provider_config.domain}{provider_config.sign_in_path}'
-	response = client.post(sign_in_url, headers=checkin_headers, timeout=30)
+	sign_in_paths = [provider_config.sign_in_path]
+	if provider_config.name == 'anyrouter' and provider_config.sign_in_path != '/api/user/checkin':
+		sign_in_paths.append('/api/user/checkin')
+
+	for index, sign_in_path in enumerate(sign_in_paths):
+		sign_in_url = f'{provider_config.domain}{sign_in_path}'
+		if sign_in_path == '/api/user/checkin':
+			status_url = f'{sign_in_url}?month={datetime.now().strftime("%Y-%m")}'
+			status_response = client.get(status_url, headers=checkin_headers, timeout=30)
+			if status_response.status_code == 200:
+				try:
+					status = status_response.json().get('data', {})
+					stats = status.get('stats', {}) if isinstance(status, dict) else {}
+					if status.get('checked_in_today') or stats.get('checked_in_today'):
+						print(f'[SUCCESS] {account_name}: Already checked in today')
+						return True
+					if status.get('captcha_enabled'):
+						print(f'[FAILED] {account_name}: Check-in requires captcha')
+						return False
+					nonce = status.get('checkin_nonce')
+					if nonce:
+						user_id = int(checkin_headers.get(provider_config.api_user_key, ''))
+						timestamp = str(int(datetime.now().timestamp()))
+						signature = hashlib.sha256(f'{user_id}:{timestamp}:{nonce}'.encode('utf-8')).hexdigest()
+						checkin_headers.update(
+							{
+								'X-Checkin-Timestamp': timestamp,
+								'X-Checkin-Signature': signature,
+							}
+						)
+				except (ValueError, TypeError, AttributeError):
+					print(f'[FAILED] {account_name}: Invalid check-in status response')
+					return False
+			elif status_response.status_code not in (404, 405):
+				print(f'[FAILED] {account_name}: Unable to get check-in status - HTTP {status_response.status_code}')
+				return False
+
+		response = client.post(sign_in_url, headers=checkin_headers, timeout=30)
+		if response.status_code != 404 or index == len(sign_in_paths) - 1:
+			break
 
 	print(f'[RESPONSE] {account_name}: Response status code {response.status_code}')
 
@@ -297,7 +375,7 @@ async def check_in_account(account: AccountConfig, account_index: int, app_confi
 		}
 
 		user_info_url = f'{provider_config.domain}{provider_config.user_info_path}'
-		user_info_before = get_user_info(client, headers, user_info_url)
+		user_info_before = get_user_info(client, headers, user_info_url, provider_config)
 		if user_info_before and user_info_before.get('success'):
 			print(user_info_before['display'])
 		elif user_info_before:
@@ -306,12 +384,12 @@ async def check_in_account(account: AccountConfig, account_index: int, app_confi
 		if provider_config.needs_manual_check_in():
 			success = execute_check_in(client, account_name, provider_config, headers)
 			# 签到后再次获取用户信息，用于计算签到收益
-			user_info_after = get_user_info(client, headers, user_info_url)
+			user_info_after = get_user_info(client, headers, user_info_url, provider_config)
 			return success, user_info_before, user_info_after
 		else:
 			print(f'[INFO] {account_name}: Check-in completed automatically (triggered by user info request)')
 			# 自动签到的情况，再次获取用户信息
-			user_info_after = get_user_info(client, headers, user_info_url)
+			user_info_after = get_user_info(client, headers, user_info_url, provider_config)
 			return True, user_info_before, user_info_after
 
 	except Exception as e:
